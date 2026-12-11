@@ -5,10 +5,12 @@ import cuponmaker.smtc.global.response.BaseResponseStatus;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.List;
 
 @Service
 @Slf4j
@@ -16,37 +18,53 @@ import java.time.LocalDateTime;
 public class CouponIssueRedisService {
 
     private final StringRedisTemplate redisTemplate;
+    private final RedisScript<Long> couponReserveScript;
+    private final RedisScript<Long> couponCancelScript;
+    private final RedisScript<Long> couponRollbackOnceScript;
 
     private static final long ROLLBACK_MARKER_TTL_SECONDS = 60 * 60 * 24;
 
-    public void reserve(Long eventId, Long userId) {
-        String userKey = getUserKey(eventId);
-        String remainingStockKey = getRemainingStockKey(eventId);
+    // coupon-reserve.lua 반환 코드
+    private static final long RESERVE_SUCCESS = 1L;
+    private static final long RESERVE_EVENT_NOT_FOUND = -1L;
+    private static final long RESERVE_ALREADY_ISSUED = -2L;
+    private static final long RESERVE_SOLD_OUT = -3L;
 
-        Boolean hasStockKey = redisTemplate.hasKey(remainingStockKey);
-        if (Boolean.FALSE.equals(hasStockKey)) {
+    // coupon-rollback-once.lua 반환 코드
+    private static final long ROLLBACK_ALREADY_DONE = -1L;
+
+    /**
+     * 재고 확인 → 중복 확인 → 재고 차감 → 유저셋 추가를 Lua 스크립트로 원자적으로 처리한다.
+     * 실패 시 Redis 상태를 전혀 변경하지 않으므로 별도의 보상 처리가 필요 없다.
+     */
+    public void reserve(Long eventId, Long userId) {
+        Long result = redisTemplate.execute(
+                couponReserveScript,
+                List.of(getRemainingStockKey(eventId), getUserKey(eventId)),
+                String.valueOf(userId)
+        );
+
+        if (result == null) {
+            throw new IllegalStateException("쿠폰 선점 스크립트 결과가 없습니다. eventId=" + eventId);
+        }
+
+        if (result == RESERVE_SUCCESS) {
+            return;
+        }
+
+        if (result == RESERVE_EVENT_NOT_FOUND) {
             throw new BaseException(BaseResponseStatus.COUPON_EVENT_NOT_FOUND);
         }
 
-        Long added = redisTemplate.opsForSet()
-                .add(userKey, String.valueOf(userId));
-
-        if (added == null || added == 0) {
+        if (result == RESERVE_ALREADY_ISSUED) {
             throw new BaseException(BaseResponseStatus.COUPON_ALREADY_ISSUED);
         }
 
-        Long remainingStock = redisTemplate.opsForValue()
-                .decrement(remainingStockKey);
-
-        if (remainingStock == null) {
-            rollbackUserOnly(eventId, userId);
-            throw new BaseException(BaseResponseStatus.COUPON_EVENT_NOT_FOUND);
-        }
-
-        if (remainingStock < 0) {
-            cancelReservation(eventId, userId);
+        if (result == RESERVE_SOLD_OUT) {
             throw new BaseException(BaseResponseStatus.COUPON_SOLD_OUT);
         }
+
+        throw new IllegalStateException("알 수 없는 쿠폰 선점 결과. eventId=" + eventId + ", result=" + result);
     }
 
     public void confirmIssue(Long eventId) {
@@ -54,35 +72,42 @@ public class CouponIssueRedisService {
                 .increment(getIssuedCountKey(eventId));
     }
 
+    /**
+     * 유저셋 제거 + 재고 복구를 Lua 스크립트로 원자적으로 처리한다.
+     * 유저셋에 해당 유저가 있을 때만 재고를 복구하므로 중복 호출돼도 재고가 과복구되지 않는다(멱등).
+     */
     public void cancelReservation(Long eventId, Long userId) {
-        redisTemplate.opsForValue()
-                .increment(getRemainingStockKey(eventId));
+        Long result = redisTemplate.execute(
+                couponCancelScript,
+                List.of(getRemainingStockKey(eventId), getUserKey(eventId)),
+                String.valueOf(userId)
+        );
 
-        redisTemplate.opsForSet()
-                .remove(getUserKey(eventId), String.valueOf(userId));
-    }
-
-    public void rollbackIfNotAlready(Long eventId, Long userId) {
-        String markerKey = getRollbackMarkerKey(eventId, userId);
-
-        Boolean firstAttempt = redisTemplate.opsForValue()
-                .setIfAbsent(
-                        markerKey,
-                        "1",
-                        Duration.ofSeconds(ROLLBACK_MARKER_TTL_SECONDS)
-                );
-
-        if (Boolean.FALSE.equals(firstAttempt)) {
-            log.warn("이미 롤백 처리된 요청, 스킵. eventId={}, userId={}", eventId, userId);
-            return;
+        if (result == null || result == 0L) {
+            log.warn("취소할 선점 내역 없음, 재고 복구 스킵. eventId={}, userId={}", eventId, userId);
         }
-
-        cancelReservation(eventId, userId);
     }
 
-    private void rollbackUserOnly(Long eventId, Long userId) {
-        redisTemplate.opsForSet()
-                .remove(getUserKey(eventId), String.valueOf(userId));
+    /**
+     * 롤백 마커 설정(SET NX EX)과 선점 취소를 하나의 Lua 스크립트로 처리한다.
+     */
+    public void rollbackIfNotAlready(Long eventId, Long userId) {
+        Long result = redisTemplate.execute(
+                couponRollbackOnceScript,
+                List.of(
+                        getRemainingStockKey(eventId),
+                        getUserKey(eventId),
+                        getRollbackMarkerKey(eventId, userId)
+                ),
+                String.valueOf(userId),
+                String.valueOf(ROLLBACK_MARKER_TTL_SECONDS)
+        );
+
+        if (result != null && result == ROLLBACK_ALREADY_DONE) {
+            log.warn("이미 롤백 처리된 요청, 스킵. eventId={}, userId={}", eventId, userId);
+        } else if (result == null || result == 0L) {
+            log.warn("롤백할 선점 내역 없음, 재고 복구 스킵. eventId={}, userId={}", eventId, userId);
+        }
     }
 
     public Long getRemainingStock(Long eventId) {
